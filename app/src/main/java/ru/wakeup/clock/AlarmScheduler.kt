@@ -89,6 +89,14 @@ object AlarmScheduler {
             AlarmManager.AlarmClockInfo(System.currentTimeMillis() + 2_000, show), intent) }
     }
 
+    fun cancelRecovery(context: Context) {
+        val pending = PendingIntent.getBroadcast(context, -1,
+            Intent(context, AlarmReceiver::class.java).setAction(RECOVER),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return
+        context.getSystemService(AlarmManager::class.java).cancel(pending)
+        pending.cancel()
+    }
+
     fun fire(context: Context, id: Int, at: Long, startService: Boolean = true) {
         val store = AlarmStore(context)
         val alarm = store.alarms().find { it.id == id && it.enabled && it.scheduledAt == at } ?: return

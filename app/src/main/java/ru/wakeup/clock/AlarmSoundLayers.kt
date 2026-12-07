@@ -4,7 +4,8 @@ import android.content.Context
 import kotlin.random.Random
 
 /** At most two looping players; only the extra player is created when irritation becomes due. */
-class AlarmSoundLayers(private val context: Context, private val random: Random = Random.Default) {
+class AlarmSoundLayers(private val context: Context, private val random: Random = Random.Default,
+    private val onPlaybackError: () -> Unit = {}) {
     var main: AlarmPlayback? = null
         private set
     var irritation: AlarmPlayback? = null
@@ -17,7 +18,7 @@ class AlarmSoundLayers(private val context: Context, private val random: Random 
         val choice = session.selectedSound ?: SoundChoice(session.alarm.sound, session.alarm.soundTitle)
         if (!playing(main)) {
             main?.player?.release()
-            main = runCatching { AlarmAudio.start(context, choice.uri) }.getOrNull()
+            main = runCatching { watch(AlarmAudio.start(context, choice.uri)) }.getOrNull()
         }
         val primary = main ?: return
         if (IrritationRules.shouldStart(session, elapsedMillis) && !playing(irritation)) {
@@ -26,11 +27,15 @@ class AlarmSoundLayers(private val context: Context, private val random: Random 
             val sameSong = !session.alarm.randomSound || extra.uri == choice.uri
             val source = if (sameSong) primary.uri.toString() else extra.uri
             irritation = runCatching {
-                AlarmAudio.start(context, source) { duration ->
+                watch(AlarmAudio.start(context, source) { duration ->
                     if (sameSong) IrritationRules.offset(duration, primary.player.currentPosition, random) else 0
-                }
+                })
             }.getOrNull()
         }
+    }
+
+    private fun watch(playback: AlarmPlayback): AlarmPlayback = playback.also {
+        it.player.setOnErrorListener { _, _, _ -> onPlaybackError(); true }
     }
 
     fun pause() {

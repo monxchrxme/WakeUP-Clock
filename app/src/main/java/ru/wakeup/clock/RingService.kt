@@ -23,6 +23,7 @@ class RingService : Service() {
     private lateinit var layers: AlarmSoundLayers
     private var current: RingSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeLockRenewAt = 0L
     private var focus: AudioFocusRequest? = null
     private var beganElapsed = 0L
     private var focusPaused = false
@@ -31,13 +32,25 @@ class RingService : Service() {
     private val pulse = object : Runnable {
         override fun run() {
             val session = current ?: return
+            if (focusPaused) return
+            val active = store.activeSession()
+            if (active?.token != session.token) {
+                releasePlayback()
+                if (active != null) start(this@RingService)
+                else {
+                    AlarmScheduler.cancelRecovery(this@RingService)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                return
+            }
             val elapsed = SystemClock.elapsedRealtime() - beganElapsed
-            if (!focusPaused && pauseAutomatically(session, elapsed)) return
+            if (pauseAutomatically(session, elapsed)) return
             if (session.alarm.persistence == Persistence.STRONG ||
                 SystemClock.elapsedRealtime() - beganElapsed <= session.alarm.fadeInSeconds * 1000L) updateVolume(session)
-            if (!focusPaused) play(session)
-            if (wakeLock?.isHeld != true) wakeLock?.acquire(10 * 60_000L)
-            handler.postDelayed(this, 1000)
+            play(session)
+            keepAwakeForPlayback()
+            scheduleNextPulse(session)
         }
     }
 
@@ -45,7 +58,9 @@ class RingService : Service() {
         super.onCreate()
         store = AlarmStore(this)
         audio = getSystemService(AudioManager::class.java)
-        layers = AlarmSoundLayers(this)
+        layers = AlarmSoundLayers(this, onPlaybackError = {
+            if (current != null && !focusPaused) schedulePulse(1_000L)
+        })
         wakeLock = getSystemService(PowerManager::class.java).newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK, "wakeup:ringing").apply { setReferenceCounted(false) }
     }
@@ -53,13 +68,16 @@ class RingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val session = store.activeSession()?.let(store::resolveSound)?.let { store.beginRinging(it) }
         if (session == null) {
+            // Even a stale startForegroundService request must be acknowledged before stopping.
+            foreground(AlarmNotifications.finished(this))
+            releasePlayback()
+            AlarmScheduler.cancelRecovery(this)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        val notification = AlarmNotifications.ringing(this, session)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(AlarmNotifications.ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        else startForeground(AlarmNotifications.ID, notification)
+        AlarmScheduler.cancelRecovery(this)
+        foreground(AlarmNotifications.ringing(this, session))
 
         if (current?.token != session.token) {
             handler.removeCallbacks(pulse)
@@ -74,29 +92,70 @@ class RingService : Service() {
             focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(attributes).setOnAudioFocusChangeListener {
                     // Alarms pause for a call; resume when Android returns audio focus.
+                    val active = current ?: return@setOnAudioFocusChangeListener
                     focusPaused = it != AudioManager.AUDIOFOCUS_GAIN
-                    if (!focusPaused) { layers.resume(); current?.let { play(it) } } else layers.pause()
+                    handler.removeCallbacks(pulse)
+                    if (focusPaused) {
+                        layers.pause()
+                        getSystemService(Vibrator::class.java).cancel()
+                        releaseWakeLock()
+                    } else if (!pauseAutomatically(active, SystemClock.elapsedRealtime() - beganElapsed)) {
+                        layers.resume()
+                        vibrate(active)
+                        keepAwakeForPlayback()
+                        schedulePulse(0)
+                    }
                 }.build()
             audio.requestAudioFocus(focus!!)
             updateVolume(session)
             play(session)
-            val vibrator = getSystemService(Vibrator::class.java)
-            vibrator.cancel()
-            if (session.alarm.vibrate) {
-                vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 700, 500), 0), attributes)
-            }
-            wakeLock?.acquire(10 * 60_000L)
-            handler.post(pulse)
+            vibrate(session)
+            keepAwakeForPlayback()
+            scheduleNextPulse(session)
             sendBroadcast(Intent(STATE_CHANGED).setPackage(packageName))
         }
         return START_STICKY
     }
 
+    private fun foreground(notification: android.app.Notification) {
+        if (Build.VERSION.SDK_INT >= 29) startForeground(AlarmNotifications.ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        else startForeground(AlarmNotifications.ID, notification)
+    }
+
     private fun pauseAutomatically(session: RingSession, elapsed: Long): Boolean {
         if (!AutoRepeatRules.shouldPause(session, elapsed) || !RingActions.automaticRepeat(this, session, elapsed)) return false
-        current = null
-        layers.release()
+        releasePlayback()
         return true
+    }
+
+    private fun schedulePulse(delayMillis: Long) {
+        handler.removeCallbacks(pulse)
+        handler.postDelayed(pulse, delayMillis)
+    }
+
+    private fun scheduleNextPulse(session: RingSession) {
+        val delay = RingTiming.nextDelay(session, SystemClock.elapsedRealtime() - beganElapsed, layers.irritation != null)
+        schedulePulse(if (layers.main == null) minOf(delay, 5_000L) else delay)
+    }
+
+    private fun vibrate(session: RingSession) {
+        val vibrator = getSystemService(Vibrator::class.java)
+        vibrator.cancel()
+        if (session.alarm.vibrate)
+            vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 700, 500), 0), attributes)
+    }
+
+    private fun keepAwakeForPlayback() {
+        val now = SystemClock.elapsedRealtime()
+        if (wakeLock?.isHeld != true || now >= wakeLockRenewAt) {
+            wakeLock?.acquire(10 * 60_000L)
+            wakeLockRenewAt = now + 9 * 60_000L
+        }
+    }
+
+    private fun releaseWakeLock() {
+        if (wakeLock?.isHeld == true) wakeLock?.release()
+        wakeLockRenewAt = 0
     }
 
     private fun updateVolume(session: RingSession) {
@@ -105,7 +164,10 @@ class RingService : Service() {
             (0.25 + 0.75 * ((SystemClock.elapsedRealtime() - beganElapsed) / (session.alarm.fadeInSeconds * 1000.0)).coerceIn(0.0, 1.0)) else 1.0
         val volume = ceil(max * (session.alarm.volume / 100.0) * fraction).toInt().coerceIn(1, max)
         // Some DND policies prohibit stream changes. Keep trying sound without crashing the service.
-        runCatching { audio.setStreamVolume(AudioManager.STREAM_ALARM, volume, 0) }
+        runCatching {
+            if (audio.getStreamVolume(AudioManager.STREAM_ALARM) != volume)
+                audio.setStreamVolume(AudioManager.STREAM_ALARM, volume, 0)
+        }
     }
 
     private fun play(session: RingSession) {
@@ -125,18 +187,24 @@ class RingService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    override fun onDestroy() {
+    private fun releasePlayback() {
         handler.removeCallbacksAndMessages(null)
         current = null
         layers.release()
         getSystemService(Vibrator::class.java).cancel()
         focus?.let { audio.abandonAudioFocusRequest(it) }
-        if (wakeLock?.isHeld == true) wakeLock?.release()
+        focus = null
+        releaseWakeLock()
         store.originalVolume()?.let { runCatching { audio.setStreamVolume(AudioManager.STREAM_ALARM, it, 0) } }
-        store.forgetVolume()
-        store.setSoundFallback(false)
-        store.setIrritationActive(false)
+        if (store.originalVolume() != null) store.forgetVolume()
+        if (store.soundFallback()) store.setSoundFallback(false)
+        if (store.irritationActive()) store.setIrritationActive(false)
+    }
+
+    override fun onDestroy() {
+        releasePlayback()
         if (store.activeSession() != null) AlarmScheduler.scheduleRecovery(this)
+        else AlarmScheduler.cancelRecovery(this)
         super.onDestroy()
     }
 
@@ -145,6 +213,10 @@ class RingService : Service() {
     companion object {
         const val STATE_CHANGED = "ru.wakeup.clock.STATE_CHANGED"
         fun start(context: Context) {
+            if (AlarmStore(context).activeSession() == null) {
+                AlarmScheduler.cancelRecovery(context)
+                return
+            }
             context.startForegroundService(Intent(context, RingService::class.java))
         }
     }

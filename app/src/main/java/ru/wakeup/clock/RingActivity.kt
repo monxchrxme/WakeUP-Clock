@@ -40,9 +40,8 @@ class RingActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         scanningToken = savedInstanceState?.getString("scanningToken")
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
-        else @Suppress("DEPRECATION") window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= 27) setShowWhenLocked(true)
+        else @Suppress("DEPRECATION") window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (AlarmStore(this@RingActivity).activeSession() == null) finish()
@@ -72,6 +71,12 @@ class RingActivity : ComponentActivity() {
         val session = all.firstOrNull { it.token == requested && it.automaticRepeat } ?: store.activeSession()
             ?: all.firstOrNull { it.automaticRepeat } ?: run { finish(); return }
         val waiting = store.activeSession()?.token != session.token
+        // Wake once for a sounding alarm. Let the usual screen timeout work, including quiet pauses.
+        if (Build.VERSION.SDK_INT >= 27) setTurnScreenOn(!waiting)
+        else @Suppress("DEPRECATION") {
+            if (waiting) window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            else window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+        }
         val root = Ui.root(this)
         root.addView(Ui.text(this, "WakeUP Clock · ${if (waiting) "Ожидание автоповтора" else if (session.test) "Проверка" else if (session.isWakeCheck) "Проверка подъёма" else if (session.automaticRepeat) "Повторный звонок" else "Будильник"}", 16f, true))
         root.addView(Ui.text(this, Ui.time(session.alarm), 76f))

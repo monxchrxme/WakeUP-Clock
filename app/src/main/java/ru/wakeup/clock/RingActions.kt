@@ -45,7 +45,10 @@ object RingActions {
         store.replaceSession(session.token, replacement)
         // A recurring automatic pause updates the same PendingIntent; cancelling it would cancel the new due time.
         if (replacement?.token != session.token) AlarmScheduler.cancelSession(context, session)
-        if (store.activeSession() == null) context.stopService(Intent(context, RingService::class.java))
+        if (store.activeSession() == null) {
+            AlarmScheduler.cancelRecovery(context)
+            context.stopService(Intent(context, RingService::class.java))
+        }
         else RingService.start(context)
         context.sendBroadcast(Intent(RingService.STATE_CHANGED).setPackage(context.packageName))
         return true

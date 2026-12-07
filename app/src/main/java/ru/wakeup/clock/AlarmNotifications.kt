@@ -41,4 +41,15 @@ object AlarmNotifications {
             .setOnlyAlertOnce(true)
             .build()
     }
+
+    /** Acknowledge a foreground start racing with dismissal, then remove this notification immediately. */
+    fun finished(context: Context): Notification {
+        channel(context)
+        return Notification.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle("WakeUP Clock")
+            .setContentText("Звонок завершён")
+            .setOnlyAlertOnce(true)
+            .build()
+    }
 }
